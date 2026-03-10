@@ -1177,5 +1177,6 @@
   "1176": "Worker exited during shutdown",
   "1177": "Worker pool ended while requests were in-flight",
   "1178": "Worker is ended, no more calls can be done to it",
-  "1179": "Export encountered an error on %s, exiting the build."
+  "1179": "Export encountered an error on %s, exiting the build.",
+  "1180": "Worker timed out"
 }
