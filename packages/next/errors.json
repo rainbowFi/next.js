@@ -1178,5 +1178,9 @@
   "1177": "Worker pool ended while requests were in-flight",
   "1178": "Worker is ended, no more calls can be done to it",
   "1179": "Export encountered an error on %s, exiting the build.",
-  "1180": "Worker timed out"
+  "1180": "Worker timed out",
+  "1181": "Worker module exports a non-function \"setup\": %s",
+  "1182": "Worker default export is not a function: %s",
+  "1183": "Worker has no own export named \"%s\"",
+  "1184": "Worker export \"%s\" is not a function: %s"
 }
