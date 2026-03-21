@@ -21,7 +21,7 @@ use turbo_tasks::{
     TurboTasksCallApi, TypedSharedReference, backend::CachedTaskType,
 };
 
-use self::aggregation_update::ComputeDirtyAndCleanUpdate;
+pub use self::aggregation_update::ComputeDirtyAndCleanUpdate;
 use crate::{
     backend::{
         EventDescription, OperationGuard, TaskDataCategory, TurboTasksBackend,
@@ -100,8 +100,10 @@ pub trait ExecuteContext<'e>: Sized {
     ///
     /// Uses hash-based lookup which may return multiple candidates due to hash collisions,
     /// then verifies each candidate by comparing the stored `persistent_task_type`.
-    /// Returns `Some(task_id)` if a matching task is found, `None` otherwise.
-    fn task_by_type(&mut self, task_type: &CachedTaskType) -> Option<TaskId>;
+    /// Returns `Some((task_id, arc))` where `arc` is the task's own `Arc<CachedTaskType>`
+    /// (same allocation as `TaskStorage.persistent_task_type`), or `None` if not found.
+    fn task_by_type(&mut self, task_type: &CachedTaskType)
+    -> Option<(TaskId, Arc<CachedTaskType>)>;
 }
 
 pub trait ChildExecuteContext<'e>: Send + Sized {
@@ -550,6 +552,7 @@ impl<'e, B: BackingStorage> ExecuteContextImpl<'e, B> {
             if let Some(task_type) = entry.task_type.clone() {
                 // Insert into the task cache to avoid future lookups
                 self.backend
+                    .storage
                     .task_cache
                     .entry(task_type)
                     .or_insert(entry.task_id);
@@ -967,7 +970,10 @@ impl<'e, B: BackingStorage> ExecuteContext<'e> for ExecuteContextImpl<'e, B> {
         self.turbo_tasks.pin()
     }
 
-    fn task_by_type(&mut self, task_type: &CachedTaskType) -> Option<TaskId> {
+    fn task_by_type(
+        &mut self,
+        task_type: &CachedTaskType,
+    ) -> Option<(TaskId, Arc<CachedTaskType>)> {
         if !self.backend.should_restore() {
             return None;
         }
@@ -986,7 +992,11 @@ impl<'e, B: BackingStorage> ExecuteContext<'e> for ExecuteContextImpl<'e, B> {
             if let Some(stored_type) = task.get_persistent_task_type()
                 && stored_type.as_ref() == task_type
             {
-                return Some(candidate_id);
+                // Clone the Arc from the task's own persistent_task_type so the caller
+                // can re-insert into task_cache using the same allocation, maintaining
+                // the invariant that task_cache and persistent_task_type share one Arc.
+                let arc = stored_type.clone();
+                return Some((candidate_id, arc));
             }
         }
         None
@@ -1032,6 +1042,7 @@ impl Display for TaskTypeRef<'_> {
     }
 }
 
+#[derive(Debug)]
 pub enum TaskType {
     Cached(Arc<CachedTaskType>),
     Transient(Arc<TransientTask>),
@@ -1330,12 +1341,12 @@ pub trait TaskGuard: Debug + TaskStorageAccessors {
     fn get_task_desc_fn(&self) -> impl Fn() -> String + Send + Sync + 'static {
         let task_type = self.get_task_type().to_owned();
         let task_id = self.id();
-        move || format!("{task_id:?} {task_type}")
+        move || format!("{task_id:?} {task_type:?}")
     }
     fn get_task_description(&self) -> String {
         let task_type = self.get_task_type().to_owned();
         let task_id = self.id();
-        format!("{task_id:?} {task_type}")
+        format!("{task_id:?} {task_type:?}")
     }
     fn get_task_name(&self) -> String {
         let task_type = self.get_task_type().to_owned();
