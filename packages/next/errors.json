@@ -1182,5 +1182,6 @@
   "1181": "Worker module exports a non-function \"setup\": %s",
   "1182": "Worker default export is not a function: %s",
   "1183": "Worker has no own export named \"%s\"",
-  "1184": "Worker export \"%s\" is not a function: %s"
+  "1184": "Worker export \"%s\" is not a function: %s",
+  "1185": "Worker is shut down, no more calls can be done to it"
 }
