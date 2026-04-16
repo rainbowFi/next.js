@@ -143,14 +143,6 @@ fn format_span_name(cat: &str, title: &str) -> String {
     }
 }
 
-/// Build a span ID by appending a leaf segment to the optional parent path.
-fn build_span_id(parent: Option<&str>, leaf: &str) -> String {
-    match parent {
-        Some(p) => format!("{p}-{leaf}"),
-        None => leaf.to_string(),
-    }
-}
-
 /// Query spans from the store.
 ///
 /// Waits up to 10 seconds for at least some data to be loaded before
@@ -251,7 +243,7 @@ pub fn query_spans(store: &Arc<StoreContainer>, options: QueryOptions) -> QueryR
                 // path (if any) with a dash so callers can pass the full string
                 // back as `parent` to drill into children.
                 let first_index = first.index;
-                let graph_id = build_span_id(options.parent.as_deref(), &format!("a{first_index}"));
+                let graph_id = format!("a{first_index}");
 
                 // start/end of the first/example span relative to parent.
                 let span_start = *first.start();
@@ -328,7 +320,7 @@ pub fn query_spans(store: &Arc<StoreContainer>, options: QueryOptions) -> QueryR
                 let rel_end = (span_end as i64) - (parent_start as i64);
 
                 SpanInfo {
-                    id: build_span_id(options.parent.as_deref(), &span.index.to_string()),
+                    id: span.index.to_string(),
                     name,
                     cpu_duration: *span.total_time(),
                     corrected_duration: *span.corrected_total_time(),
@@ -368,10 +360,8 @@ pub fn query_spans(store: &Arc<StoreContainer>, options: QueryOptions) -> QueryR
 ///   segment is needed to look up the span whose children we want to enumerate; the earlier
 ///   segments provide navigation context for the caller.
 fn resolve_span_by_id<'a>(store: &'a store::Store, id: &str) -> Option<SpanRef<'a>> {
-    // Take only the last path segment (everything after the final `-`).
-    let last = id.split('-').next_back().unwrap_or(id);
     // Strip the optional "a" prefix that marks aggregated spans.
-    let index_str = last.strip_prefix('a').unwrap_or(last);
+    let index_str = id.strip_prefix('a').unwrap_or(id);
     let index: usize = index_str.parse().ok()?;
     store.spans.get(index).map(|s| SpanRef {
         span: s,
