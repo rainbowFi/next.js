@@ -1239,6 +1239,7 @@ export async function handleBuildComplete({
                 normalizedRoute + prefetchSegmentDirSuffix,
                 segmentPath
               ) + prefetchSegmentSuffix
+            const isRouteTreeSegment = segmentPath === '/_tree'
 
             // Only use the fallback value when the allowQuery is defined and
             // either: (1) it is empty, meaning segments do not vary by params,
@@ -1263,7 +1264,12 @@ export async function handleBuildComplete({
               config: {
                 ...initialOutput.config,
                 bypassFor: undefined,
-                partialFallback: undefined,
+                // The route tree prefetch is the canonical prefetch trigger
+                // for warming a more specific partial fallback shell. Other
+                // segment fetches stay cache-only.
+                partialFallback: isRouteTreeSegment
+                  ? initialOutput.config.partialFallback
+                  : undefined,
               },
 
               fallback: {

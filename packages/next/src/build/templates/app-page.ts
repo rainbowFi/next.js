@@ -504,6 +504,8 @@ export async function handler(
           ? rawSegmentPrefetchHeader[0]
           : undefined
       : undefined)
+  const isRouteTreePrefetchRequest =
+    isPrefetchRSCRequest && segmentPrefetchHeader === '/_tree'
 
   // TODO: investigate existing bug with shouldServeStreamingMetadata always
   // being true for a revalidate due to modifying the base-server this.renderOpts
@@ -1177,10 +1179,9 @@ export async function handler(
                 // Instant Navigation Testing API requests intentionally keep
                 // the route in shell mode; don't upgrade these in background.
                 !isInstantNavigationTest &&
-                // Avoid background revalidate during prefetches; this can trigger
-                // static prerender errors that surface as 500s for the prefetch
-                // request itself.
-                !isPrefetchRSCRequest
+                // Allow the canonical route-tree prefetch to warm the upgraded
+                // shell, but keep per-segment fetches cache-only.
+                (!isPrefetchRSCRequest || isRouteTreePrefetchRequest)
               ) {
                 scheduleOnNextTick(async () => {
                   const responseCache = routeModule.getResponseCache(req)

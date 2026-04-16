@@ -13,11 +13,23 @@ describe('adapter-partial-fallback', () => {
     const withGspPrerender = outputs.prerenders.find(
       (output) => output.pathname === '/with-gsp/[slug]'
     )
+    const withGspRouteTreePrerender = outputs.prerenders.find(
+      (output) =>
+        output.pathname === '/with-gsp/[slug].segments/_tree.segment.rsc'
+    )
     const withoutGspPrerender = outputs.prerenders.find(
       (output) => output.pathname === '/without-gsp/[slug]'
     )
+    const withoutGspRouteTreePrerender = outputs.prerenders.find(
+      (output) =>
+        output.pathname === '/without-gsp/[slug].segments/_tree.segment.rsc'
+    )
     const genericPrefixPrerender = outputs.prerenders.find(
       (output) => output.pathname === '/prefix/[one]/[two]'
+    )
+    const genericPrefixRouteTreePrerender = outputs.prerenders.find(
+      (output) =>
+        output.pathname === '/prefix/[one]/[two].segments/_tree.segment.rsc'
     )
     const generatedPrefixPrerender = outputs.prerenders.find(
       (output) => output.pathname === '/prefix/b/[two]'
@@ -30,20 +42,31 @@ describe('adapter-partial-fallback', () => {
     )
 
     expect(withGspPrerender).toBeDefined()
+    expect(withGspRouteTreePrerender).toBeDefined()
     expect(withoutGspPrerender).toBeDefined()
+    expect(withoutGspRouteTreePrerender).toBeDefined()
     expect(genericPrefixPrerender).toBeDefined()
+    expect(genericPrefixRouteTreePrerender).toBeDefined()
     expect(generatedPrefixPrerender).toBeDefined()
     expect(genericDashedPrerender).toBeDefined()
     expect(generatedDashedPrerender).toBeDefined()
 
     expect(withGspPrerender.config.partialFallback).toBe(true)
     expect(withGspPrerender.config.allowQuery).toEqual(['nxtPslug'])
+    expect(withGspRouteTreePrerender.config.partialFallback).toBe(true)
+    expect(withGspRouteTreePrerender.config.allowQuery).toEqual(['nxtPslug'])
 
     expect(withoutGspPrerender.config.partialFallback).toBeUndefined()
     expect(withoutGspPrerender.config.allowQuery).toEqual([])
+    expect(withoutGspRouteTreePrerender.config.partialFallback).toBeUndefined()
+    expect(withoutGspRouteTreePrerender.config.allowQuery).toEqual([])
 
     expect(genericPrefixPrerender.config.partialFallback).toBe(true)
     expect(genericPrefixPrerender.config.allowQuery).toEqual(['nxtPone'])
+    expect(genericPrefixRouteTreePrerender.config.partialFallback).toBe(true)
+    expect(genericPrefixRouteTreePrerender.config.allowQuery).toEqual([
+      'nxtPone',
+    ])
 
     expect(generatedPrefixPrerender.config.partialFallback).toBeUndefined()
     expect(generatedPrefixPrerender.config.allowQuery).toEqual([])
