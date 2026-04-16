@@ -121,13 +121,13 @@ export async function startTurboTraceServerCli(
     'query_spans',
     {
       description:
-        'Query spans from a turbopack trace file. Returns spans with timing, CPU usage, and attribute details. Set `outputType` to "json" for machine-readable output or "markdown" (default) for human-readable output. Use the `parent` parameter (with an ID from a previous result) to drill into children. Results are paginated to 20 spans per page.',
+        'Query spans from a turbopack trace file. Returns spans with timing, CPU usage, and attribute details. Set `outputType` to "json" for machine-readable output or "markdown" (default) for human-readable output. Use the `parent` parameter to drill into children. For aggregated mode, build a path by joining parent IDs with "-" (e.g. first query returns id "a123", drill in with parent="a123", its child "a456" becomes parent="a123-a456"). Results are paginated to 20 spans per page.',
       inputSchema: {
         parent: z
           .string()
           .optional()
           .describe(
-            'Span ID to enumerate children of. Omit for root-level spans. Use the `id` field from a previous result.'
+            'Span ID to enumerate children of. Omit for root-level spans. For aggregated mode, build a "-"-separated path: e.g. "a123" then "a123-a456". For raw mode, use the plain numeric id.'
           ),
         aggregated: z
           .boolean()

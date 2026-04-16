@@ -12,7 +12,7 @@ use std::{
 use rustc_hash::FxHasher;
 
 use self::{
-    reader::TraceReader, server::serve, span_graph_ref::SpanGraphEventRef, span_ref::SpanRef,
+    reader::TraceReader, server::serve, span_graph_ref::SpanGraphRef, span_ref::SpanRef,
     store_container::StoreContainer,
 };
 
@@ -61,6 +61,13 @@ const PAGE_SIZE: usize = 20;
 pub struct QueryOptions {
     /// Optional parent span ID (as produced by `SpanInfo::id`).
     /// `None` means root level.
+    ///
+    /// For aggregated mode, this is a `-`-separated path of segments where
+    /// each `a<N>` segment navigates into the aggregated graph child whose
+    /// first span index is `N`.  Example: `"a2119-a2120"` means "root graph
+    /// child 2119, then its child 2120".
+    ///
+    /// For raw mode, only the last segment matters (the raw span index).
     pub parent: Option<String>,
     /// When true, aggregate child spans with the same name.
     pub aggregated: bool,
@@ -76,14 +83,12 @@ pub struct QueryOptions {
 pub struct SpanInfo {
     /// Span ID string.
     ///
-    /// The format encodes both the type and the navigation path:
-    /// - A **raw span** leaf is its decimal index: `"123"`.
-    /// - An **aggregated span** leaf is `"a"` + the first-span index: `"a123"`.
-    /// - When the span is a child of another span, the parent's ID is prepended with a dash
-    ///   separator, e.g. `"a5-a34"` or `"1-a5-a34-20"`.
+    /// - A **raw span** is its decimal index: `"123"`.
+    /// - An **aggregated span** is `"a"` + the first-span index: `"a123"`.
     ///
-    /// Pass the full ID as the `parent` option of the next `query_spans` call
-    /// to enumerate the children of that span.
+    /// To drill into children, concatenate the current parent path with this
+    /// ID: e.g. if parent was `"a2119"` and this ID is `"a2120"`, pass
+    /// `"a2119-a2120"` as the next `parent`.
     pub id: String,
     /// Display name: `"category title"` or just `"title"`.
     pub name: String,
@@ -143,6 +148,72 @@ fn format_span_name(cat: &str, title: &str) -> String {
     }
 }
 
+/// Walk the aggregation graph tree following a `-`-separated path of `a<N>`
+/// segments. Returns the graph node at the end of the path, or `None` if
+/// any segment doesn't match.
+///
+/// Each segment `a<N>` selects the child `SpanGraphRef` whose first span
+/// index equals `N`.
+fn resolve_graph_by_path<'a>(store: &'a store::Store, path: &str) -> Option<SpanGraphRef<'a>> {
+    let segments: Vec<&str> = path.split('-').collect();
+    if segments.is_empty() {
+        return None;
+    }
+
+    // Start from the root graph children.
+    let root_children: Vec<SpanGraphRef<'a>> = store
+        .root_span()
+        .graph()
+        .filter_map(|event| match event {
+            span_graph_ref::SpanGraphEventRef::Child { graph } => Some(graph),
+            span_graph_ref::SpanGraphEventRef::SelfTime { .. } => None,
+        })
+        .collect();
+
+    let mut current_node: Option<SpanGraphRef<'a>> = None;
+
+    for (i, segment) in segments.iter().enumerate() {
+        let index_str = segment.strip_prefix('a')?;
+        let target_index: usize = index_str.parse().ok()?;
+
+        let children = if i == 0 {
+            &root_children
+        } else {
+            // We need the children of current_node. Since we can't store
+            // them across iterations easily, we re-collect each time.
+            // This is fine because the path depth is small.
+            return resolve_graph_remaining(current_node.as_ref()?, &segments[i..]);
+        };
+
+        current_node = children
+            .iter()
+            .find(|g| g.first_span().index == target_index)
+            .cloned();
+        if current_node.is_none() {
+            return None;
+        }
+    }
+
+    current_node
+}
+
+/// Continue resolving graph segments starting from a known graph node.
+fn resolve_graph_remaining<'a>(
+    start: &SpanGraphRef<'a>,
+    segments: &[&str],
+) -> Option<SpanGraphRef<'a>> {
+    let mut current = start.clone();
+    for segment in segments {
+        let index_str = segment.strip_prefix('a')?;
+        let target_index: usize = index_str.parse().ok()?;
+        let children: Vec<SpanGraphRef<'a>> = current.children().collect();
+        current = children
+            .into_iter()
+            .find(|g| g.first_span().index == target_index)?;
+    }
+    Some(current)
+}
+
 /// Query spans from the store.
 ///
 /// Waits up to 10 seconds for at least some data to be loaded before
@@ -167,201 +238,210 @@ pub fn query_spans(store: &Arc<StoreContainer>, options: QueryOptions) -> QueryR
     let store_guard = store.read();
     let store_ref = &*store_guard;
 
-    // Resolve the parent span.
-    let parent_span: Option<SpanRef<'_>> = if let Some(ref parent_id) = options.parent {
-        resolve_span_by_id(store_ref, parent_id)
+    if options.aggregated {
+        query_spans_aggregated(store_ref, &options)
     } else {
-        None
+        query_spans_raw(store_ref, &options)
+    }
+}
+
+/// Aggregated mode: group child spans by name using the SpanGraph tree.
+fn query_spans_aggregated(store: &store::Store, options: &QueryOptions) -> QueryResult {
+    // Resolve the parent to a SpanGraphRef by walking the graph tree,
+    // or use root-level graph children if no parent is given.
+    let graph_children: Vec<SpanGraphRef<'_>> = if let Some(ref parent_id) = options.parent {
+        if let Some(parent_graph) = resolve_graph_by_path(store, parent_id) {
+            parent_graph.children().collect()
+        } else {
+            // Path didn't resolve — return empty result.
+            return QueryResult {
+                spans: Vec::new(),
+                page: 1,
+                total_pages: 1,
+                total_count: 0,
+            };
+        }
+    } else {
+        store
+            .root_span()
+            .graph()
+            .filter_map(|event| match event {
+                span_graph_ref::SpanGraphEventRef::Child { graph } => Some(graph),
+                span_graph_ref::SpanGraphEventRef::SelfTime { .. } => None,
+            })
+            .collect()
     };
+
+    // Get parent start time for relative offsets.
+    let parent_start = options
+        .parent
+        .as_ref()
+        .and_then(|id| resolve_span_by_id(store, id))
+        .map(|s| *s.start())
+        .unwrap_or_default();
+
+    // Apply search filter.
+    let mut filtered: Vec<_> = if let Some(ref query) = options.search {
+        graph_children
+            .into_iter()
+            .filter(|g| {
+                let (cat, title) = g.nice_name();
+                cat.contains(query.as_str()) || title.contains(query.as_str())
+            })
+            .collect()
+    } else {
+        graph_children
+    };
+
+    // Sort if requested.
+    if options.sort {
+        filtered.sort_by(|a, b| {
+            b.corrected_total_time()
+                .cmp(&a.corrected_total_time())
+                .then_with(|| b.total_time().cmp(&a.total_time()))
+        });
+    }
+
+    let (page_items, page, total_pages, total_count) = paginate(filtered, options.page);
+
+    let spans = page_items
+        .into_iter()
+        .map(|graph| {
+            let first = graph.first_span();
+            let (cat, title) = graph.nice_name();
+            let name = format_span_name(cat, title);
+            let count = graph.count() as u64;
+            let total_cpu = *graph.total_time();
+            let total_corrected = *graph.corrected_total_time();
+            let avg_cpu = total_cpu.checked_div(count).unwrap_or(0);
+            let avg_corrected = total_corrected.checked_div(count).unwrap_or(0);
+
+            let first_index = first.index;
+            let graph_id = format!("a{first_index}");
+
+            // start/end of the first/example span relative to parent.
+            let span_start = *first.start();
+            let span_end = *first.end();
+            let rel_start = (span_start as i64) - (parent_start as i64);
+            let rel_end = (span_end as i64) - (parent_start as i64);
+
+            SpanInfo {
+                id: graph_id,
+                name,
+                cpu_duration: *first.total_time(),
+                corrected_duration: *first.corrected_total_time(),
+                start_relative_to_parent: rel_start,
+                end_relative_to_parent: rel_end,
+                args: first
+                    .args()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                is_aggregated: count > 1,
+                count: Some(count),
+                total_cpu_duration: Some(total_cpu),
+                avg_cpu_duration: Some(avg_cpu),
+                total_corrected_duration: Some(total_corrected),
+                avg_corrected_duration: Some(avg_corrected),
+                first_span_id: Some(first_index.to_string()),
+            }
+        })
+        .collect();
+
+    QueryResult {
+        spans,
+        page,
+        total_pages,
+        total_count,
+    }
+}
+
+/// Raw (non-aggregated) mode: list individual child spans.
+fn query_spans_raw(store: &store::Store, options: &QueryOptions) -> QueryResult {
+    // Resolve the parent span. For raw mode, only the last segment matters.
+    let parent_span: Option<SpanRef<'_>> = options
+        .parent
+        .as_ref()
+        .and_then(|id| resolve_span_by_id(store, id));
 
     let parent_start = parent_span.as_ref().map(|s| *s.start()).unwrap_or_default();
 
-    if options.aggregated {
-        // Collect aggregated children (SpanGraphRef) from either the resolved
-        // parent span or the root.
-        let graph_children: Vec<_> = if let Some(ref parent) = parent_span {
-            // The parent might be an aggregated node: look up which graph node
-            // the parent ID refers to, then iterate its children's graph events.
-            // For simplicity, resolve via the parent span's graph().
-            parent
-                .graph()
-                .filter_map(|event| match event {
-                    SpanGraphEventRef::Child { graph } => Some(graph),
-                    SpanGraphEventRef::SelfTime { .. } => None,
-                })
-                .collect()
+    let raw_children: Vec<SpanRef<'_>> = if let Some(ref parent) = parent_span {
+        parent.children().collect()
+    } else {
+        store.root_spans().collect()
+    };
+
+    // Apply search filter using the span's search index.
+    let mut filtered: Vec<_> = if let Some(ref query) = options.search {
+        if let Some(ref parent) = parent_span {
+            parent.search(query).collect()
         } else {
-            // Root level: use root span's graph.
-            store_ref
-                .root_span()
-                .graph()
-                .filter_map(|event| match event {
-                    SpanGraphEventRef::Child { graph } => Some(graph),
-                    SpanGraphEventRef::SelfTime { .. } => None,
-                })
-                .collect()
-        };
-
-        // Apply search filter.
-        let mut filtered: Vec<_> = if let Some(ref query) = options.search {
-            graph_children
-                .into_iter()
-                .filter(|g| {
-                    let (cat, title) = g.nice_name();
-                    cat.contains(query.as_str()) || title.contains(query.as_str())
-                })
-                .collect()
-        } else {
-            graph_children
-        };
-
-        // Sort if requested.
-        if options.sort {
-            filtered.sort_by(|a, b| {
-                b.corrected_total_time()
-                    .cmp(&a.corrected_total_time())
-                    .then_with(|| b.total_time().cmp(&a.total_time()))
-            });
-        }
-
-        let (page_items, page, total_pages, total_count) = paginate(filtered, options.page);
-
-        let spans = page_items
-            .into_iter()
-            .map(|graph| {
-                let first = graph.first_span();
-                let (cat, title) = graph.nice_name();
-                let name = format_span_name(cat, title);
-                let count = graph.count() as u64;
-                let total_cpu = *graph.total_time();
-                let total_corrected = *graph.corrected_total_time();
-                let avg_cpu = total_cpu.checked_div(count).unwrap_or(0);
-                let avg_corrected = total_corrected.checked_div(count).unwrap_or(0);
-
-                // Build the full path ID for this aggregated span.
-                // The leaf segment is "a{first_span_index}"; prepend the parent
-                // path (if any) with a dash so callers can pass the full string
-                // back as `parent` to drill into children.
-                let first_index = first.index;
-                let graph_id = format!("a{first_index}");
-
-                // start/end of the first/example span relative to parent.
-                let span_start = *first.start();
-                let span_end = *first.end();
-                let rel_start = (span_start as i64) - (parent_start as i64);
-                let rel_end = (span_end as i64) - (parent_start as i64);
-
-                SpanInfo {
-                    id: graph_id,
-                    name,
-                    cpu_duration: *first.total_time(),
-                    corrected_duration: *first.corrected_total_time(),
-                    start_relative_to_parent: rel_start,
-                    end_relative_to_parent: rel_end,
-                    args: first
-                        .args()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect(),
-                    is_aggregated: count > 1,
-                    count: Some(count),
-                    total_cpu_duration: Some(total_cpu),
-                    avg_cpu_duration: Some(avg_cpu),
-                    total_corrected_duration: Some(total_corrected),
-                    avg_corrected_duration: Some(avg_corrected),
-                    first_span_id: Some(first_index.to_string()),
-                }
-            })
-            .collect();
-
-        QueryResult {
-            spans,
-            page,
-            total_pages,
-            total_count,
+            store.root_span().search(query).collect()
         }
     } else {
-        // Raw spans mode.
-        let raw_children: Vec<SpanRef<'_>> = if let Some(ref parent) = parent_span {
-            parent.children().collect()
-        } else {
-            store_ref.root_spans().collect()
-        };
+        raw_children
+    };
 
-        // Apply search filter using the span's search index.
-        let mut filtered: Vec<_> = if let Some(ref query) = options.search {
-            if let Some(ref parent) = parent_span {
-                parent.search(query).collect()
-            } else {
-                store_ref.root_span().search(query).collect()
+    // Sort if requested.
+    if options.sort {
+        filtered.sort_by(|a, b| {
+            b.corrected_total_time()
+                .cmp(&a.corrected_total_time())
+                .then_with(|| b.total_time().cmp(&a.total_time()))
+        });
+    }
+
+    let (page_items, page, total_pages, total_count) = paginate(filtered, options.page);
+
+    let spans = page_items
+        .into_iter()
+        .map(|span| {
+            let (cat, title) = span.nice_name();
+            let name = format_span_name(cat, title);
+            let span_start = *span.start();
+            let span_end = *span.end();
+            let rel_start = (span_start as i64) - (parent_start as i64);
+            let rel_end = (span_end as i64) - (parent_start as i64);
+
+            SpanInfo {
+                id: span.index.to_string(),
+                name,
+                cpu_duration: *span.total_time(),
+                corrected_duration: *span.corrected_total_time(),
+                start_relative_to_parent: rel_start,
+                end_relative_to_parent: rel_end,
+                args: span
+                    .args()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                is_aggregated: false,
+                count: None,
+                total_cpu_duration: None,
+                avg_cpu_duration: None,
+                total_corrected_duration: None,
+                avg_corrected_duration: None,
+                first_span_id: None,
             }
-        } else {
-            raw_children
-        };
+        })
+        .collect();
 
-        // Sort if requested.
-        if options.sort {
-            filtered.sort_by(|a, b| {
-                b.corrected_total_time()
-                    .cmp(&a.corrected_total_time())
-                    .then_with(|| b.total_time().cmp(&a.total_time()))
-            });
-        }
-
-        let (page_items, page, total_pages, total_count) = paginate(filtered, options.page);
-
-        let spans = page_items
-            .into_iter()
-            .map(|span| {
-                let (cat, title) = span.nice_name();
-                let name = format_span_name(cat, title);
-                let span_start = *span.start();
-                let span_end = *span.end();
-                let rel_start = (span_start as i64) - (parent_start as i64);
-                let rel_end = (span_end as i64) - (parent_start as i64);
-
-                SpanInfo {
-                    id: span.index.to_string(),
-                    name,
-                    cpu_duration: *span.total_time(),
-                    corrected_duration: *span.corrected_total_time(),
-                    start_relative_to_parent: rel_start,
-                    end_relative_to_parent: rel_end,
-                    args: span
-                        .args()
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect(),
-                    is_aggregated: false,
-                    count: None,
-                    total_cpu_duration: None,
-                    avg_cpu_duration: None,
-                    total_corrected_duration: None,
-                    avg_corrected_duration: None,
-                    first_span_id: None,
-                }
-            })
-            .collect();
-
-        QueryResult {
-            spans,
-            page,
-            total_pages,
-            total_count,
-        }
+    QueryResult {
+        spans,
+        page,
+        total_pages,
+        total_count,
     }
 }
 
 /// Resolve a span by its MCP ID string.
 ///
-/// IDs use the format `[a]<index>[-[a]<index>...]`:
-/// - A plain decimal segment (e.g. `"123"`) refers to a raw span at that store index.
-/// - A segment prefixed with `"a"` (e.g. `"a123"`) refers to the first span of an aggregated group
-///   at that store index.
-/// - Segments are separated by `-` to form a navigation path, e.g. `"a5-a34-20"`. Only the **last**
-///   segment is needed to look up the span whose children we want to enumerate; the earlier
-///   segments provide navigation context for the caller.
+/// For raw span IDs (e.g. `"123"`) or the last segment of a path
+/// (e.g. `"a2119-a2120"` → span at index 2120), returns the `SpanRef`.
 fn resolve_span_by_id<'a>(store: &'a store::Store, id: &str) -> Option<SpanRef<'a>> {
+    // For path-style IDs, take the last segment.
+    let last = id.split('-').next_back().unwrap_or(id);
     // Strip the optional "a" prefix that marks aggregated spans.
-    let index_str = id.strip_prefix('a').unwrap_or(id);
+    let index_str = last.strip_prefix('a').unwrap_or(last);
     let index: usize = index_str.parse().ok()?;
     store.spans.get(index).map(|s| SpanRef {
         span: s,
