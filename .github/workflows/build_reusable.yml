@@ -315,8 +315,20 @@ jobs:
       - run: ANALYZE=1 pnpm build
         if: ${{ inputs.skipInstallBuild != 'yes' }}
 
-      - run: pnpm playwright install --with-deps ${{ inputs.browser }}
+      - name: Install Playwright browsers
         if: ${{ inputs.skipInstallBuild != 'yes' }}
+        run: |
+          PW_VERSION=$(pnpm playwright --version 2>/dev/null || echo "unknown")
+          BROWSERS="${{ inputs.browser }}"
+          STAMP_KEY=$(echo "${PW_VERSION}:${BROWSERS}" | tr ' ' '-')
+          STAMP="$HOME/.cache/playwright-deps-${STAMP_KEY}"
+          if [ -f "$STAMP" ]; then
+            pnpm playwright install ${{ inputs.browser }}
+          else
+            pnpm playwright install --with-deps ${{ inputs.browser }}
+            mkdir -p "$(dirname "$STAMP")"
+            touch "$STAMP"
+          fi
 
       - name: Download pre-built test timings
         if: ${{ inputs.testTimingsArtifact != '' }}
